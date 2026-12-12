@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "note": "Manuelle Einträge (Etappe 3): PyPI/npm werden über pip/npm installiert, GitHub/Add-on/proot zeigen nur den Installationsbefehl. Eigene Einträge einfach ergänzen.",
+  "packages": [
+    {
+      "name": "yt-dlp",
+      "source": "pypi",
+      "category": "multimedia",
+      "short": "Videos von YouTube und vielen anderen Seiten herunterladen",
+      "description": "yt-dlp ist ein Kommandozeilen-Programm zum Herunterladen von Videos und Audio von YouTube und vielen anderen Plattformen.",
+      "homepage": "https://github.com/yt-dlp/yt-dlp",
+      "install_cmd": "pip install yt-dlp"
+    },
+    {
+      "name": "httpie",
+      "source": "pypi",
+      "category": "netzwerk",
+      "short": "Freundlicher HTTP-Client für die Kommandozeile",
+      "description": "HTTPie ist ein benutzerfreundlicher HTTP-Client zum Testen von APIs direkt im Terminal.",
+      "homepage": "https://httpie.io/",
+      "install_cmd": "pip install httpie"
+    },
+    {
+      "name": "speedtest-cli",
+      "source": "pypi",
+      "category": "netzwerk",
+      "short": "Internetgeschwindigkeit im Terminal messen",
+      "description": "speedtest-cli misst Download, Upload und Ping über speedtest.net direkt in Termux.",
+      "homepage": "https://github.com/sivel/speedtest-cli",
+      "install_cmd": "pip install speedtest-cli"
+    }
+  ]
+}
