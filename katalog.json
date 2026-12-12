@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "Manuelle Einträge (Etappe 3): PyPI/npm werden über pip/npm installiert, GitHub/Add-on/proot zeigen nur den Installationsbefehl. Eigene Einträge einfach ergänzen.",
+  "note": "Manuelle Einträge (Etappe 3): PyPI/npm werden über pip/npm installiert, GitHub/Add-on/proot zeigen nur den Installationsbefehl. 'empfohlen' = Empfehlungen im Katalog. Optional 'image' (https-URL) pro Eintrag für einen Screenshot – wird über den PkgDash-Proxy geladen.",
   "packages": [
     {
       "name": "yt-dlp",
@@ -29,5 +29,19 @@
       "homepage": "https://github.com/sivel/speedtest-cli",
       "install_cmd": "pip install speedtest-cli"
     }
+  ],
+  "empfohlen": [
+    "git",
+    "python",
+    "nodejs",
+    "vim",
+    "nano",
+    "curl",
+    "wget",
+    "openssh",
+    "nginx",
+    "mariadb",
+    "ffmpeg",
+    "htop"
   ]
 }

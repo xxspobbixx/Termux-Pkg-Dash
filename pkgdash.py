@@ -36,6 +36,11 @@ try:
 except ImportError:
     katalog_sources = None
 
+try:
+    import pkgdash_features as features
+except ImportError:
+    features = None
+
 # ---------------------------------------------------------------------------
 # Konfiguration & Pfade
 # ---------------------------------------------------------------------------
@@ -72,7 +77,7 @@ SERVER_STATE_FILE = SERVER_DATA / "state.json"
 PYHTTP_PID_FILE = SERVER_DATA / "pyhttp.pid"
 PYHTTP_LOG_FILE = SERVER_DATA / "pyhttp.log"
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 HOST = "127.0.0.1"  # bewusst nur Loopback – Dashboard hat Terminal/Dateizugriff
 PORT = 8765
 SETTINGS_FILE = DATA_DIR / "settings.json"
@@ -447,8 +452,16 @@ def pkg_action(mgr: str, name: str, action: str) -> Dict[str, Any]:
     if action == "info":
         return {"ok": True, "info": text or "Keine Information verfügbar"}
     if rc == 0:
-        return {"ok": True, "message": f"{action} von „{name}“ erfolgreich.\n\n{text[:1500]}"}
-    return {"ok": False, "message": f"Fehler (Code {rc}):\n{text[:1500]}"}
+        result = {"ok": True, "message": f"{action} von „{name}“ erfolgreich.\n\n{text[:1500]}"}
+    else:
+        result = {"ok": False, "message": f"Fehler (Code {rc}):\n{text[:1500]}"}
+    if features is not None:
+        try:
+            features.record_history(mgr, name, action, result["ok"],
+                                    "" if result["ok"] else text[:200])
+        except Exception:
+            pass
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1034,8 +1047,16 @@ def system_processes(q: str = "") -> Dict[str, Any]:
 
 
 def system_kill(pid: int) -> Dict[str, Any]:
-    if not isinstance(pid, int) or pid <= 1:
-        return {"ok": False, "message": "Ungültige PID"}
+    if not isinstance(pid, int) or pid < 100:
+        return {"ok": False, "message": "Ungültige PID (System-PIDs < 100 sind geschützt)"}
+    if hasattr(os, "getuid"):
+        try:
+            if Path(f"/proc/{pid}").stat().st_uid != os.getuid():
+                return {"ok": False, "message": "Nur eigene Prozesse dürfen beendet werden"}
+        except FileNotFoundError:
+            return {"ok": True, "message": f"PID {pid} existiert nicht (mehr)"}
+        except Exception:
+            pass
     # Don't kill ourselves
     if pid == os.getpid():
         return {"ok": False, "message": "Eigenen Prozess kann nicht beendet werden"}
@@ -1736,7 +1757,9 @@ def dashboard_data() -> Dict[str, Any]:
             "system": system_info(),
             "services_running": sum(1 for x in services if x.get("running")),
             "services_total": len(services),
-            "backups_count": len(backup_list().get("backups", []))}
+            "backups_count": len(backup_list().get("backups", [])),
+            "events_unread": (features.list_events()["unread"]
+                              if features is not None else 0)}
 
 def _ver_tuple(v: str):
     return tuple(int(x) for x in re.findall(r"\d+", v or "")[:3]) or (0,)
@@ -1744,6 +1767,8 @@ def _ver_tuple(v: str):
 def update_check() -> Dict[str, Any]:
     url = load_settings().get("update_url") or ""
     if not url:
+        if features is not None:
+            return features.self_update_check()
         return {"ok": False, "message": "Keine Update-URL in den Einstellungen hinterlegt."}
     if not url.startswith("https://"):
         return {"ok": False, "message": "Update-URL muss https:// sein."}
@@ -3087,6 +3112,7 @@ async function katOpen(name) {
     document.getElementById("kat-d-desc").textContent = p.description || "unbekannt";
     document.getElementById("kat-d-cmd").textContent = p.install_cmd || "unbekannt";
     window._katCurrent = p;
+    if (window.katExtras) window.katExtras(p);
     document.getElementById("kat-d-action-msg").innerHTML = "";
     const deps = document.getElementById("kat-d-deps");
     deps.innerHTML = "";
@@ -3217,6 +3243,7 @@ document.getElementById("bk-schedule").onclick = async () => {
 loadDashboard();
 loadManagers();
 </script>
+<script src="/pkgdash_ui.js"></script>
 </body>
 </html>
 """
@@ -3234,9 +3261,19 @@ LOGIN_PAGE = """<!DOCTYPE html><html lang="de"><head><meta charset="UTF-8">
 input{width:100%;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#f1f5f9;box-sizing:border-box}
 button{width:100%;padding:10px;margin-top:10px;border:0;border-radius:8px;background:#3b82f6;color:#fff;font-size:1rem}</style></head>
 <body><form class="card" method="post" action="/login">
-<h1>📦 PkgDash</h1><p>Zugangsschlüssel eingeben (steht in der Termux-Ausgabe beim Start).</p>
-<input type="password" name="key" autocomplete="current-password" autofocus required>
+<h1>📦 PkgDash</h1><p>Zugangsschlüssel eingeben (steht in ~/.pkgdash/access_key)
+oder mit Benutzername und Passwort anmelden.</p>
+<input type="password" name="key" autocomplete="current-password" autofocus
+ placeholder="Zugangsschlüssel">
+<p style="text-align:center;color:#94a3b8;margin:12px 0 6px">– oder –</p>
+<input type="text" name="user" autocomplete="username" placeholder="Benutzername"
+ style="margin-bottom:8px">
+<input type="password" name="password" autocomplete="current-password" placeholder="Passwort">
 <button type="submit">Anmelden</button></form></body></html>"""
+
+if features is not None:
+    features.init(sys.modules[__name__])
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = f"PkgDash/{VERSION}"
@@ -3269,6 +3306,32 @@ class Handler(BaseHTTPRequestHandler):
     def _key_valid(self, key: str) -> bool:
         return bool(key) and secrets.compare_digest(key, ACCESS_KEY)
 
+    def _session_token(self) -> str:
+        cookie = self.headers.get("Cookie", "")
+        for part in cookie.split(";"):
+            part = part.strip()
+            if part.startswith("pkgdash_session="):
+                return part.split("=", 1)[1]
+        return ""
+
+    def _auth_info(self) -> Optional[Dict[str, Any]]:
+        """{'user','role'} oder None. Schlüssel-Login = Admin."""
+        if self._key_valid(self._presented_key()):
+            return {"user": "key", "role": "admin"}
+        if features is not None:
+            sess = features.session_role(self._session_token())
+            if sess:
+                return {"user": sess.get("user", ""), "role": sess.get("role", "readonly")}
+        return None
+
+    def _auth_role(self) -> Optional[str]:
+        info = self._auth_info()
+        return info["role"] if info else None
+
+    def _auth_user(self) -> Optional[str]:
+        info = self._auth_info()
+        return info["user"] if info else None
+
     def _rate_limited(self) -> bool:
         now = time.time()
         fails = [t for t in self._failures.get(self.client_address[0], []) if now - t < 300]
@@ -3297,7 +3360,7 @@ class Handler(BaseHTTPRequestHandler):
         if self._rate_limited():
             self.send_error(429, "Zu viele Fehlversuche – 5 Minuten warten")
             return False
-        if not self._key_valid(self._presented_key()):
+        if self._auth_info() is None:
             self._failures.setdefault(self.client_address[0], []).append(time.time())
             body = b"Unauthorized - falscher oder fehlender Schluessel"
             self.send_response(401)
@@ -3308,6 +3371,14 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return False
         return True
+
+    def _set_session_cookie_and_redirect(self, token: str) -> None:
+        self.send_response(303)
+        self.send_header("Location", "/")
+        self.send_header("Set-Cookie",
+                         f"pkgdash_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800")
+        self._security_headers()
+        self.end_headers()
 
     def _set_key_cookie_and_redirect(self) -> None:
         self.send_response(303)
@@ -3355,6 +3426,22 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
+        # Freigabe-Link: einziger unauthentifizierter Endpunkt (nur eine Datei)
+        if path.startswith("/share/") and features is not None:
+            if not self._host_ok():
+                self.send_error(403, "Host nicht erlaubt")
+                return
+            if self._rate_limited():
+                self.send_error(429, "Zu viele Versuche")
+                return
+            token = path[len("/share/"):]
+            if features.resolve_share(token, count=False) is None:
+                self._failures.setdefault(self.client_address[0], []).append(time.time())
+                self.send_error(404, "Freigabe nicht gefunden oder abgelaufen")
+                return
+            features.serve_share(self, token)
+            return
+
         if path in ("/", "/index.html"):
             if not self._host_ok():
                 self.send_error(403, "Host nicht erlaubt")
@@ -3367,7 +3454,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._failures.setdefault(self.client_address[0], []).append(time.time())
                     self.send_error(401, "Falscher Schlüssel")
                 return
-            if not self._key_valid(self._presented_key()):
+            if self._auth_info() is None:
                 self._html(LOGIN_PAGE)
                 return
             html = (HTML_PAGE.replace("%%KEY%%", "")
@@ -3381,6 +3468,25 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         qs = parse_qs(parsed.query)
+
+        if path == "/pkgdash_ui.js":
+            js_path = Path(__file__).resolve().parent / "pkgdash_ui.js"
+            try:
+                body = js_path.read_bytes()
+            except Exception:
+                self.send_error(404, "pkgdash_ui.js fehlt")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self._security_headers()
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if features is not None and features.handle_get(self, path, qs):
+            return
 
         if path == "/api/dashboard":
             self._json(200, dashboard_data())
@@ -3462,11 +3568,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/sets":
-            sets = load_json(SETS_FILE, [])
-            if not sets:
-                sets = [{"name": "devtools", "mgr": "pkg", "packages": ["git", "curl", "wget", "nano", "openssh"]}]
-                save_json(SETS_FILE, sets)
-            self._json(200, {"sets": sets})
+            if features is not None:
+                self._json(200, features.list_sets())
+            else:
+                self._json(200, {"sets": load_json(SETS_FILE, [])})
             return
 
         if path == "/api/terminal/cwd" and self.has_terminal:
@@ -3636,9 +3741,16 @@ class Handler(BaseHTTPRequestHandler):
             form = parse_qs(self.rfile.read(length).decode("utf-8", "replace")) if length > 0 else {}
             if self._key_valid((form.get("key") or [""])[0]):
                 self._set_key_cookie_and_redirect()
-            else:
-                self._failures.setdefault(self.client_address[0], []).append(time.time())
-                self.send_error(401, "Falscher Schlüssel")
+                return
+            user = (form.get("user") or [""])[0].strip()
+            password = (form.get("password") or [""])[0]
+            role = features.verify_user(user, password) if (features is not None and user) else None
+            if role:
+                token = features.create_session(user, role)
+                self._set_session_cookie_and_redirect(token)
+                return
+            self._failures.setdefault(self.client_address[0], []).append(time.time())
+            self.send_error(401, "Falscher Schlüssel oder falsche Zugangsdaten")
             return
         if not self._check_auth():
             return
@@ -3646,6 +3758,29 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         body = self._read_json()
+
+        if path == "/api/logout":
+            if features is not None:
+                features.destroy_session(self._session_token())
+            body_out = json.dumps({"ok": True, "message": "Abgemeldet."}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body_out)))
+            self.send_header("Set-Cookie", "pkgdash_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+            self.send_header("Set-Cookie", "pkgdash_key=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+            self._security_headers()
+            self.end_headers()
+            self.wfile.write(body_out)
+            return
+
+        # Nur-Lesen-Rolle: keine mutierenden Aktionen (serverseitig)
+        if self._auth_role() == "readonly":
+            self._json(403, {"ok": False,
+                             "message": "Nur-Lesen-Benutzer dürfen keine Änderungen vornehmen."})
+            return
+
+        if features is not None and features.handle_post(self, path, body):
+            return
 
         if path == "/api/settings":
             try:
@@ -3657,6 +3792,10 @@ class Handler(BaseHTTPRequestHandler):
                              "message": "Einstellungen gespeichert (Port wirkt beim nächsten Start)."})
             return
         if path == "/api/settings/new-key":
+            if not self._key_valid(self._presented_key()):
+                self._json(403, {"ok": False,
+                                 "message": "Neuen Schlüssel nur per Schlüssel-Login erzeugen."})
+                return
             global ACCESS_KEY
             ACCESS_KEY = secrets.token_urlsafe(32)
             try:
@@ -3745,22 +3884,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/sets/install":
-            name = body.get("name", "")
-            sets = load_json(SETS_FILE, [])
-            s = next((x for x in sets if x.get("name") == name), None)
-            if not s:
-                self._json(200, {"ok": False, "message": "Set nicht gefunden"})
-                return
-            mgr = s.get("mgr", "pkg")
-            ok_count = 0
-            for pkg in s.get("packages") or []:
-                r = pkg_action(mgr, pkg, "install")
-                if r.get("ok"):
-                    ok_count += 1
-            self._json(200, {
-                "ok": ok_count > 0,
-                "message": f"Set „{name}“: {ok_count}/{len(s.get('packages') or [])} installiert",
-            })
+            if features is not None:
+                self._json(200, features.install_set(body.get("name", "")))
+            else:
+                self._json(200, {"ok": False, "message": "pkgdash_features.py fehlt"})
             return
 
         # ---- Server POST ----
@@ -3772,11 +3899,17 @@ class Handler(BaseHTTPRequestHandler):
                 port = int(port) if port is not None else None
             except Exception:
                 port = None
-            self._json(200, service_start(sid, bind=bind, port=port))
+            result = service_start(sid, bind=bind, port=port)
+            if features is not None and result.get("ok"):
+                features.note_service_action(sid, "start")
+            self._json(200, result)
             return
 
         if path == "/api/server/stop":
-            self._json(200, service_stop(body.get("id", "")))
+            result = service_stop(body.get("id", ""))
+            if features is not None and result.get("ok"):
+                features.note_service_action(body.get("id", ""), "stop")
+            self._json(200, result)
             return
 
         if path == "/api/server/restart":
@@ -3863,11 +3996,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, fm_unzip(body.get("path", ""), body.get("dest")))
             return
         if path == "/api/backup/create":
-            self._json(200, backup_create(
+            result = backup_create(
                 include_packages=bool(body.get("include_packages", True)),
                 folders=body.get("folders") or [],
                 include_keys=bool(body.get("include_keys", False)),
-            ))
+            )
+            if features is not None and result.get("ok"):
+                features.add_event("backup", "Backup erstellt",
+                                   result.get("message", ""))
+            self._json(200, result)
             return
         if path == "/api/backup/restore":
             self._json(200, backup_restore(
@@ -4022,6 +4159,8 @@ def main() -> None:
         port += 1
 
     server = ThreadingHTTPServer((HOST, port), Handler)
+    if features is not None:
+        features.start_monitor()
 
     print()
     print("=" * 50)

@@ -319,6 +319,7 @@ def load_katalog_json() -> List[Dict[str, Any]]:
                 "installed": False,
                 "has_update": False,
                 "examples": it.get("examples") or [],
+                "image": it.get("image") if str(it.get("image") or "").startswith("https://") else "",
             })
         return out
     except Exception:
